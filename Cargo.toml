@@ -33,7 +33,7 @@ serde = { version = "1.0", features = ["derive"] }
 tracing-subscriber = "0.3"
 
 [features]
-default = ["sqlite", "migrations"]
+default = []
 postgres = ["sqlx/postgres", "eventually-any/postgres"]
 sqlite = ["sqlx/sqlite", "eventually-any/sqlite"]
 mysql = ["sqlx/mysql", "eventually-any/mysql"]
