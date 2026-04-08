@@ -58,7 +58,9 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+
+#[allow(unused_imports)]
+use crate::logging::{error, info, warn};
 
 use crate::{Checkpoint, ProjectionRunner, Projector, RunnerError};
 

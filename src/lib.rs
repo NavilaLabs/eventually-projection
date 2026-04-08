@@ -43,6 +43,18 @@
 //!   transaction — see [`ProjectionRunner::run_once_in_tx`]).
 //! - Roll your own: Redis `SET`, a file, an in-memory `AtomicU64`, anything.
 //!
+//! ## Tracing
+//!
+//! Structured logging is optional.  Enable the `tracing` feature to activate
+//! log output from the runner and daemon:
+//!
+//! ```toml
+//! eventually-projection = { version = "…", features = ["tracing"] }
+//! ```
+//!
+//! Without the feature every log macro is a no-op and the `tracing` crate is
+//! not pulled into your dependency graph at all.
+//!
 //! ## Example
 //!
 //! ```rust,ignore
@@ -79,10 +91,14 @@ use std::fmt;
 
 use async_trait::async_trait;
 use sqlx::{AnyPool, Row};
-use tracing::{debug, instrument, trace};
 
 pub mod checkpoint;
 pub mod daemon;
+mod logging;
+
+// Bring our conditional macros into scope for this module.
+#[allow(unused_imports)]
+use logging::{debug, instrument, trace};
 
 pub use checkpoint::{Checkpoint, InMemoryCheckpoint, SqlCheckpoint};
 pub use daemon::{BackoffConfig, ProjectionDaemon};
@@ -415,7 +431,10 @@ impl ProjectionRunner {
     /// The checkpoint is advanced **after** the entire batch is processed
     /// successfully.  If the projector errors mid-batch, the checkpoint stays
     /// at the previous position and the failing event will be retried.
-    #[instrument(skip(self, projector, checkpoint), fields(source = ?self.source, batch = self.batch_size))]
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(skip(self, projector, checkpoint), fields(source = ?self.source, batch = self.batch_size))
+    )]
     pub async fn run_once<P, C>(
         &self,
         projector: &mut P,
