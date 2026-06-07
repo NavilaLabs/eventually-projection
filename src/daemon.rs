@@ -16,13 +16,13 @@
 //! let mut daemon = ProjectionDaemon::new();
 //!
 //! daemon.register(
-//!     ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams),
+//!     ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await,
 //!     DashboardProjector::new(pool.clone()),
 //!     SqlCheckpoint::new(pool.clone(), "dashboard").await?,
 //! );
 //!
 //! daemon.register(
-//!     ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams),
+//!     ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await,
 //!     OrderIndexProjector::new(search_client.clone()),
 //!     SqlCheckpoint::new(pool.clone(), "order_index").await?,
 //! );
@@ -44,9 +44,9 @@
 //! | Outcome | Next sleep |
 //! |---|---|
 //! | Full batch processed (may be more) | 0 ms — poll immediately |
-//! | Partial batch (caught up for now) | [`BackoffConfig::min_idle_ms`] |
-//! | Zero events (fully caught up) | sleep grows toward [`BackoffConfig::max_idle_ms`] |
-//! | Error | exponential backoff toward [`BackoffConfig::max_error_ms`] |
+//! | Partial batch (caught up for now) | [`BackoffConfig::min_idle`] |
+//! | Zero events (fully caught up) | sleep grows toward [`BackoffConfig::max_idle`] |
+//! | Error | exponential backoff toward [`BackoffConfig::max_error`] |
 //!
 //! This means a busy event stream causes continuous polling with zero sleep,
 //! while a quiet system settles to one cheap `SELECT` per projection every
@@ -59,39 +59,35 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-#[allow(unused_imports)]
-use crate::logging::{error, info, warn};
+#[cfg(feature = "tracing")]
+use tracing::{error, info, warn};
 
 use crate::{Checkpoint, ProjectionRunner, Projector, RunnerError};
 
-// ── BackoffConfig ─────────────────────────────────────────────────────────
-
 /// Timing parameters for the poll loop of a single projection task.
-///
-/// All values are in milliseconds.
 #[derive(Debug, Clone)]
 pub struct BackoffConfig {
     /// Sleep duration when the projection is fully caught up and there are no
     /// new events.  The actual sleep grows from this toward
-    /// [`max_idle_ms`](Self::max_idle_ms) on consecutive empty polls.
+    /// [`max_idle`](Self::max_idle) on consecutive empty polls.
     ///
-    /// Default: `100` ms.
-    pub min_idle_ms: u64,
+    /// Default: 100 ms.
+    pub min_idle: Duration,
 
     /// Maximum sleep duration when consistently idle.
     ///
-    /// Default: `5_000` ms (5 s).
-    pub max_idle_ms: u64,
+    /// Default: 5 s.
+    pub max_idle: Duration,
 
     /// Initial sleep duration after a recoverable error.
     ///
-    /// Default: `500` ms.
-    pub min_error_ms: u64,
+    /// Default: 500 ms.
+    pub min_error: Duration,
 
     /// Maximum sleep duration after repeated errors.
     ///
-    /// Default: `30_000` ms (30 s).
-    pub max_error_ms: u64,
+    /// Default: 30 s.
+    pub max_error: Duration,
 
     /// The factor by which the sleep grows on consecutive empty polls or
     /// consecutive errors.
@@ -109,17 +105,15 @@ pub struct BackoffConfig {
 impl Default for BackoffConfig {
     fn default() -> Self {
         Self {
-            min_idle_ms: 100,
-            max_idle_ms: 5_000,
-            min_error_ms: 500,
-            max_error_ms: 30_000,
+            min_idle:  Duration::from_millis(100),
+            max_idle:  Duration::from_millis(5_000),
+            min_error: Duration::from_millis(500),
+            max_error: Duration::from_millis(30_000),
             backoff_factor: 2.0,
             max_consecutive_errors: None,
         }
     }
 }
-
-// ── ProjectionDaemon ──────────────────────────────────────────────────────
 
 /// A supervisor that runs multiple projections concurrently as Tokio tasks.
 ///
@@ -197,6 +191,7 @@ impl ProjectionDaemon {
     ///
     /// This is the main entry point.  Call it from your `main` or a
     /// long-lived Tokio task.
+    #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
     pub async fn run_until_cancelled(mut self) {
         let mut set = JoinSet::new();
         let token = self.token.clone();
@@ -211,13 +206,11 @@ impl ProjectionDaemon {
             set.spawn(task_future);
         }
 
-        // Wait until all tasks finish (they finish when the token is cancelled
-        // or they exhaust their max_consecutive_errors budget).
         while let Some(result) = set.join_next().await {
             match result {
                 Ok(()) => {}
                 Err(e) if e.is_cancelled() => {}
-                Err(e) => error!("projection task panicked: {e}"),
+                Err(e) => { error!("projection task panicked: {e}"); }
             }
         }
 
@@ -231,8 +224,7 @@ impl Default for ProjectionDaemon {
     }
 }
 
-// ── Per-projection poll loop ──────────────────────────────────────────────
-
+#[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
 async fn run_projection_loop<P, C>(
     runner: ProjectionRunner,
     mut projector: P,
@@ -246,14 +238,13 @@ async fn run_projection_loop<P, C>(
     C::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
 {
     let batch_size = runner.batch_size() as usize;
-    let mut idle_sleep_ms = config.min_idle_ms;
-    let mut error_sleep_ms = config.min_error_ms;
+    let mut idle_sleep  = config.min_idle;
+    let mut error_sleep = config.min_error;
     let mut consecutive_errors: u32 = 0;
 
     info!("projection loop started");
 
     loop {
-        // Check for cancellation before each poll cycle.
         if token.is_cancelled() {
             break;
         }
@@ -261,29 +252,31 @@ async fn run_projection_loop<P, C>(
         match runner.run_once(&mut projector, &mut checkpoint).await {
             Ok(processed) => {
                 consecutive_errors = 0;
-                error_sleep_ms = config.min_error_ms;
+                error_sleep = config.min_error;
 
-                let sleep_ms = if processed >= batch_size {
+                let sleep = if processed >= batch_size {
                     // Full batch — there may be more immediately.
-                    0
+                    Duration::ZERO
                 } else if processed > 0 {
                     // Partial batch — caught up for now, but events may arrive soon.
-                    config.min_idle_ms
+                    config.min_idle
                 } else {
                     // Empty — back off gradually.
-                    let ms = idle_sleep_ms;
-                    idle_sleep_ms = ((idle_sleep_ms as f64 * config.backoff_factor) as u64)
-                        .min(config.max_idle_ms);
-                    ms
+                    let current = idle_sleep;
+                    idle_sleep = Duration::from_millis(
+                        (idle_sleep.as_millis() as f64 * config.backoff_factor) as u64,
+                    )
+                    .min(config.max_idle);
+                    current
                 };
 
                 // Reset idle backoff when there was actual work.
                 if processed > 0 {
-                    idle_sleep_ms = config.min_idle_ms;
+                    idle_sleep = config.min_idle;
                 }
 
-                if sleep_ms > 0 {
-                    sleep_cancellable(sleep_ms, &token).await;
+                if sleep > Duration::ZERO {
+                    sleep_cancellable(sleep, &token).await;
                 }
             }
 
@@ -293,7 +286,7 @@ async fn run_projection_loop<P, C>(
                     position,
                     consecutive_errors,
                     error = %source,
-                    sleep_ms = error_sleep_ms,
+                    sleep = ?error_sleep,
                     "projector error — will retry after backoff"
                 );
 
@@ -307,10 +300,12 @@ async fn run_projection_loop<P, C>(
                     }
                 }
 
-                let sleep_ms = error_sleep_ms;
-                error_sleep_ms = ((error_sleep_ms as f64 * config.backoff_factor) as u64)
-                    .min(config.max_error_ms);
-                sleep_cancellable(sleep_ms, &token).await;
+                let sleep = error_sleep;
+                error_sleep = Duration::from_millis(
+                    (error_sleep.as_millis() as f64 * config.backoff_factor) as u64,
+                )
+                .min(config.max_error);
+                sleep_cancellable(sleep, &token).await;
             }
 
             Err(RunnerError::Checkpoint(e)) => {
@@ -320,7 +315,7 @@ async fn run_projection_loop<P, C>(
                 warn!(
                     consecutive_errors,
                     error = %e,
-                    sleep_ms = error_sleep_ms,
+                    sleep = ?error_sleep,
                     "checkpoint error — will retry after backoff"
                 );
 
@@ -331,14 +326,15 @@ async fn run_projection_loop<P, C>(
                     }
                 }
 
-                let sleep_ms = error_sleep_ms;
-                error_sleep_ms = ((error_sleep_ms as f64 * config.backoff_factor) as u64)
-                    .min(config.max_error_ms);
-                sleep_cancellable(sleep_ms, &token).await;
+                let sleep = error_sleep;
+                error_sleep = Duration::from_millis(
+                    (error_sleep.as_millis() as f64 * config.backoff_factor) as u64,
+                )
+                .min(config.max_error);
+                sleep_cancellable(sleep, &token).await;
             }
 
             Err(e) => {
-                // Infrastructure errors (DB down, migration missing).
                 error!(error = %e, "fatal projection infrastructure error — stopping loop");
                 break;
             }
@@ -348,10 +344,9 @@ async fn run_projection_loop<P, C>(
     info!("projection loop stopped");
 }
 
-/// Sleep for `ms` milliseconds, but wake immediately if the token is cancelled.
-async fn sleep_cancellable(ms: u64, token: &CancellationToken) {
+async fn sleep_cancellable(duration: Duration, token: &CancellationToken) {
     tokio::select! {
         _ = token.cancelled() => {}
-        _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+        _ = tokio::time::sleep(duration) => {}
     }
 }

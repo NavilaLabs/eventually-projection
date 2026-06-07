@@ -1,6 +1,6 @@
 //! # eventually-projection
 //!
-//! Pull-based, database-agnostic projection runner for [`eventually-any`] event
+//! Pull-based, database-agnostic projection runner for `eventually-any` event
 //! stores.
 //!
 //! ## Overview
@@ -39,8 +39,8 @@
 //! your stack:
 //!
 //! - [`SqlCheckpoint`] — stores the position in a table in the **same** database
-//!   as the event store (atomic with projection updates when used in a
-//!   transaction — see [`ProjectionRunner::run_once_in_tx`]).
+//!   as the event store (share a transaction with your projector write for
+//!   exactly-once semantics).
 //! - Roll your own: Redis `SET`, a file, an in-memory `AtomicU64`, anything.
 //!
 //! ## Tracing
@@ -77,7 +77,7 @@
 //! }
 //!
 //! let checkpoint = SqlCheckpoint::new(pool.clone(), "order_count_projection").await?;
-//! let runner = ProjectionRunner::new(pool, ProjectionSource::AllStreams)
+//! let runner = ProjectionRunner::new(pool, ProjectionSource::AllStreams).await
 //!     .with_batch_size(100);
 //!
 //! // Call this on a schedule or in a background task:
@@ -92,18 +92,37 @@ use std::fmt;
 use async_trait::async_trait;
 use sqlx::{AnyPool, Row};
 
+/// No-op shims for `tracing` macros used unconditionally throughout the crate.
+/// Compiled only when the `tracing` feature is disabled — every macro call
+/// becomes a zero-cost no-op without per-call `#[cfg]` guards.
+#[cfg(not(feature = "tracing"))]
+#[macro_use]
+mod tracing_noop {
+    macro_rules! trace {
+        ($($t:tt)*) => {};
+    }
+    macro_rules! debug {
+        ($($t:tt)*) => {};
+    }
+    macro_rules! info {
+        ($($t:tt)*) => {};
+    }
+    macro_rules! warn {
+        ($($t:tt)*) => {};
+    }
+    macro_rules! error {
+        ($($t:tt)*) => {};
+    }
+}
+
+#[cfg(feature = "tracing")]
+use tracing::{debug, trace};
+
 pub mod checkpoint;
 pub mod daemon;
-mod logging;
-
-// Bring our conditional macros into scope for this module.
-#[allow(unused_imports)]
-use logging::{debug, instrument, trace};
 
 pub use checkpoint::{Checkpoint, InMemoryCheckpoint, SqlCheckpoint};
 pub use daemon::{BackoffConfig, ProjectionDaemon};
-
-// ── RawEvent ──────────────────────────────────────────────────────────────
 
 /// A single event row fetched from the `events` table, before any domain
 /// deserialisation.
@@ -134,8 +153,6 @@ pub struct RawEvent {
     pub schema_version: u32,
 }
 
-// ── Projector ─────────────────────────────────────────────────────────────
-
 /// The projection handler.  Implement this for each read model you want to
 /// maintain.
 ///
@@ -158,8 +175,6 @@ pub trait Projector: Send {
     async fn handle(&mut self, event: RawEvent) -> Result<(), Self::Error>;
 }
 
-// ── ProjectionSource ──────────────────────────────────────────────────────
-
 /// Which events the [`ProjectionRunner`] feeds to the [`Projector`].
 #[derive(Debug, Clone)]
 pub enum ProjectionSource {
@@ -176,8 +191,6 @@ pub enum ProjectionSource {
     /// The checkpoint position is the last per-stream `version` seen.
     Stream(String),
 }
-
-// ── RunnerError ───────────────────────────────────────────────────────────
 
 /// Errors that can occur during a projection run.
 #[derive(Debug, thiserror::Error)]
@@ -209,8 +222,6 @@ where
     MigrationRequired,
 }
 
-// ── ProjectionRunner ──────────────────────────────────────────────────────
-
 /// Wires together the event store, a [`Projector`], and a [`Checkpoint`].
 ///
 /// Create one runner per logical projection.  The runner is cheap to clone
@@ -220,6 +231,7 @@ pub struct ProjectionRunner {
     pool: AnyPool,
     source: ProjectionSource,
     batch_size: u32,
+    backend: String,
 }
 
 impl ProjectionRunner {
@@ -227,11 +239,17 @@ impl ProjectionRunner {
     ///
     /// Call [`Self::run_migrations`] once before using the runner to ensure the
     /// `global_position` column exists on the `events` table.
-    pub fn new(pool: AnyPool, source: ProjectionSource) -> Self {
+    pub async fn new(pool: AnyPool, source: ProjectionSource) -> Self {
+        let backend = pool
+            .acquire()
+            .await
+            .map(|c| c.backend_name().to_string())
+            .unwrap_or_default();
         Self {
             pool,
             source,
             batch_size: 256,
+            backend,
         }
     }
 
@@ -260,8 +278,7 @@ impl ProjectionRunner {
     /// Uses plain DDL rather than sqlx file-based migrations so it does not
     /// conflict with `eventually-any`'s own `_sqlx_migrations` table.
     pub async fn run_migrations(&self) -> Result<(), sqlx::Error> {
-        let backend = self.detect_backend().await;
-        match backend.as_str() {
+        match self.backend.as_str() {
             "PostgreSQL" => self.run_migrations_postgres().await,
             "MySQL" => self.run_migrations_mysql().await,
             _ => self.run_migrations_sqlite().await, // SQLite + any other
@@ -269,12 +286,10 @@ impl ProjectionRunner {
     }
 
     async fn run_migrations_postgres(&self) -> Result<(), sqlx::Error> {
-        // Sequence — idempotent via IF NOT EXISTS.
         sqlx::query("CREATE SEQUENCE IF NOT EXISTS events_global_position_seq")
             .execute(&self.pool)
             .await?;
 
-        // Column — guard with a DO $$ block so it's a no-op if it exists.
         sqlx::query(
             "DO $$ BEGIN
                IF NOT EXISTS (
@@ -290,7 +305,6 @@ impl ProjectionRunner {
         .execute(&self.pool)
         .await?;
 
-        // Index — idempotent via IF NOT EXISTS.
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS events_global_position_idx \
              ON events (global_position)",
@@ -302,7 +316,6 @@ impl ProjectionRunner {
     }
 
     async fn run_migrations_sqlite(&self) -> Result<(), sqlx::Error> {
-        // Check whether the column already exists.
         let exists: bool = sqlx::query(
             "SELECT COUNT(*) as cnt FROM pragma_table_info('events') \
              WHERE name = 'global_position'",
@@ -323,7 +336,6 @@ impl ProjectionRunner {
                 .await?;
         }
 
-        // Trigger — DROP + CREATE so it is always in sync even if it existed before.
         sqlx::query("DROP TRIGGER IF EXISTS events_assign_global_position")
             .execute(&self.pool)
             .await?;
@@ -357,7 +369,6 @@ impl ProjectionRunner {
     }
 
     async fn run_migrations_mysql(&self) -> Result<(), sqlx::Error> {
-        // Sequence helper table.
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS events_position_seq (
                  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY
@@ -366,7 +377,6 @@ impl ProjectionRunner {
         .execute(&self.pool)
         .await?;
 
-        // Check if global_position column exists.
         let exists: bool = sqlx::query(
             "SELECT COUNT(*) as cnt
              FROM information_schema.columns
@@ -394,7 +404,6 @@ impl ProjectionRunner {
             .await?;
         }
 
-        // Trigger.
         sqlx::query("DROP TRIGGER IF EXISTS events_assign_global_position")
             .execute(&self.pool)
             .await?;
@@ -420,8 +429,6 @@ impl ProjectionRunner {
 
         Ok(())
     }
-
-    // ── Core run methods ──────────────────────────────────────────────────
 
     /// Fetch and process **one batch** of events, then advance the checkpoint.
     ///
@@ -481,7 +488,7 @@ impl ProjectionRunner {
         Ok(count)
     }
 
-    /// Keep calling [`run_once`] until no new events are available.
+    /// Keep calling [`Self::run_once`] until no new events are available.
     ///
     /// Returns the total number of events processed across all batches.
     ///
@@ -508,16 +515,6 @@ impl ProjectionRunner {
         Ok(total)
     }
 
-    // ── Internal: event fetching ──────────────────────────────────────────
-
-    async fn detect_backend(&self) -> String {
-        self.pool
-            .acquire()
-            .await
-            .map(|c| c.backend_name().to_string())
-            .unwrap_or_default()
-    }
-
     async fn fetch_batch<PE, CE>(
         &self,
         from_position: i64,
@@ -526,11 +523,9 @@ impl ProjectionRunner {
         PE: fmt::Debug + fmt::Display,
         CE: fmt::Debug + fmt::Display,
     {
-        let backend = self.detect_backend().await;
         let batch = self.batch_size as i64;
 
-        let rows = match (&self.source, backend.as_str()) {
-            // ── All streams ───────────────────────────────────────────────
+        let rows = match (&self.source, self.backend.as_str()) {
             (ProjectionSource::AllStreams, "PostgreSQL") => {
                 sqlx::query(
                     r#"SELECT event_stream_id, "version", global_position, "type",
@@ -575,7 +570,6 @@ impl ProjectionRunner {
                 .await
             }
 
-            // ── Single stream ─────────────────────────────────────────────
             (ProjectionSource::Stream(stream_id), "PostgreSQL") => {
                 sqlx::query(
                     r#"SELECT event_stream_id, "version", global_position, "type",
@@ -633,47 +627,49 @@ impl ProjectionRunner {
         })?;
 
         rows.iter()
-            .map(|row| parse_row(row))
+            .map(RawEvent::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(RunnerError::EventStore)
     }
 }
 
-// ── Row parsing ───────────────────────────────────────────────────────────
+impl TryFrom<&sqlx::any::AnyRow> for RawEvent {
+    type Error = sqlx::Error;
 
-fn parse_row(row: &sqlx::any::AnyRow) -> Result<RawEvent, sqlx::Error> {
-    let stream_id: String = row.try_get("event_stream_id")?;
-    let version: i64 = row
-        .try_get::<i32, _>("version")
-        .map(|v| v as i64)
-        .or_else(|_| row.try_get("version"))?;
-    let global_position: i64 = row
-        .try_get::<i32, _>("global_position")
-        .map(|v| v as i64)
-        .or_else(|_| row.try_get("global_position"))?;
-    let event_type: String = row.try_get("type")?;
-    let payload_bytes: Vec<u8> = row.try_get("event")?;
-    let schema_version: u32 = row
-        .try_get::<i32, _>("schema_version")
-        .map(|v| v as u32)
-        .unwrap_or(1);
+    fn try_from(row: &sqlx::any::AnyRow) -> Result<Self, Self::Error> {
+        let stream_id: String = row.try_get("event_stream_id")?;
+        let version: i64 = row
+            .try_get::<i32, _>("version")
+            .map(|v| v as i64)
+            .or_else(|_| row.try_get("version"))?;
+        let global_position: i64 = row
+            .try_get::<i32, _>("global_position")
+            .map(|v| v as i64)
+            .or_else(|_| row.try_get("global_position"))?;
+        let event_type: String = row.try_get("type")?;
+        let payload_bytes: Vec<u8> = row.try_get("event")?;
+        let schema_version: u32 = row
+            .try_get::<i32, _>("schema_version")
+            .map(|v| v as u32)
+            .unwrap_or(1);
 
-    // metadata may be stored as text (SQLite) or jsonb (Postgres) or JSON (MySQL)
-    let metadata: serde_json::Value = {
-        let raw: String = row.try_get("metadata").or_else(|_| {
-            row.try_get::<Vec<u8>, _>("metadata")
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-        })?;
-        serde_json::from_str(&raw).unwrap_or(serde_json::Value::Object(Default::default()))
-    };
+        // metadata may be stored as text (SQLite) or jsonb (Postgres) or JSON (MySQL)
+        let metadata: serde_json::Value = {
+            let raw: String = row.try_get("metadata").or_else(|_| {
+                row.try_get::<Vec<u8>, _>("metadata")
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })?;
+            serde_json::from_str(&raw).unwrap_or(serde_json::Value::Object(Default::default()))
+        };
 
-    Ok(RawEvent {
-        stream_id,
-        version,
-        global_position,
-        event_type,
-        payload_bytes,
-        metadata,
-        schema_version,
-    })
+        Ok(RawEvent {
+            stream_id,
+            version,
+            global_position,
+            event_type,
+            payload_bytes,
+            metadata,
+            schema_version,
+        })
+    }
 }

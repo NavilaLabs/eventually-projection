@@ -160,8 +160,9 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("eventually-any migrations: {e}"))?;
 
     // ── 2. Run projection migrations (adds global_position column) ─────────
-    let runner =
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).with_batch_size(50);
+    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+        .await
+        .with_batch_size(50);
     runner.run_migrations().await?;
 
     // ── 3. Append some events ─────────────────────────────────────────────
@@ -315,7 +316,8 @@ async fn main() -> anyhow::Result<()> {
     let stream_runner = ProjectionRunner::new(
         pool.clone(),
         ProjectionSource::Stream("order-1".to_string()),
-    );
+    )
+    .await;
     stream_runner.run_migrations().await?;
 
     let mut order1_projector = OrderStatusProjector::default();

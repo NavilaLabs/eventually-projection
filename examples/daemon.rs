@@ -132,7 +132,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let runner_template = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams);
+    let runner_template = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await;
     runner_template.run_migrations().await?;
 
     // Shared state so main() can print final totals after shutdown.
@@ -144,29 +144,33 @@ async fn main() -> anyhow::Result<()> {
 
     // Projection A: revenue — aggressive polling (low latency matters).
     daemon.register_with_config(
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).with_batch_size(100),
+        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+            .await
+            .with_batch_size(100),
         RevenueProjector {
             state: Arc::clone(&revenue_state),
         },
         SqlCheckpoint::new(pool.clone(), "revenue_projection").await?,
         BackoffConfig {
-            min_idle_ms: 50,
-            max_idle_ms: 1_000,
+            min_idle: Duration::from_millis(50),
+            max_idle: Duration::from_millis(1_000),
             ..BackoffConfig::default()
         },
     );
 
     // Projection B: cancellation rate — relaxed polling (analytics, not latency-sensitive).
     daemon.register_with_config(
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).with_batch_size(256),
+        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+            .await
+            .with_batch_size(256),
         CancellationProjector {
             placed: 0,
             cancelled: 0,
         },
         InMemoryCheckpoint::new(), // ephemeral — resets on restart
         BackoffConfig {
-            min_idle_ms: 500,
-            max_idle_ms: 5_000,
+            min_idle: Duration::from_millis(500),
+            max_idle: Duration::from_millis(5_000),
             ..BackoffConfig::default()
         },
     );

@@ -32,7 +32,7 @@ async fn in_memory_pool() -> sqlx::AnyPool {
 /// Run both eventually-any migrations and projection migrations on `pool`.
 async fn bootstrap(pool: &sqlx::AnyPool) {
     eventually_any::run_migrations(pool).await.unwrap();
-    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams);
+    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await;
     runner.run_migrations().await.unwrap();
 }
 
@@ -120,8 +120,9 @@ async fn run_once_processes_events_in_global_position_order() {
         .await
         .unwrap();
 
-    let runner =
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).with_batch_size(10);
+    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+        .await
+        .with_batch_size(10);
 
     let mut projector = CountingProjector::default();
     let mut checkpoint = InMemoryCheckpoint::new();
@@ -163,8 +164,9 @@ async fn run_until_caught_up_exhausts_all_events() {
         let _ = v;
     }
 
-    let runner =
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).with_batch_size(2); // small batch to exercise multiple rounds
+    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+        .await
+        .with_batch_size(2); // small batch to exercise multiple rounds
 
     let mut projector = CountingProjector::default();
     let mut checkpoint = InMemoryCheckpoint::new();
@@ -202,7 +204,7 @@ async fn checkpoint_resumes_from_last_position() {
         .await
         .unwrap();
 
-    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams);
+    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await;
 
     // First run — process 2 events.
     let mut p1 = CountingProjector::default();
@@ -266,7 +268,8 @@ async fn single_stream_source_ignores_other_streams() {
     let runner = ProjectionRunner::new(
         pool.clone(),
         ProjectionSource::Stream("watched".to_string()),
-    );
+    )
+    .await;
 
     let mut projector = CountingProjector::default();
     let mut checkpoint = InMemoryCheckpoint::new();
@@ -301,7 +304,7 @@ async fn sql_checkpoint_persists_across_instances() {
         .await
         .unwrap();
 
-    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams);
+    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await;
 
     // First "process" — uses SqlCheckpoint.
     {
@@ -357,7 +360,7 @@ async fn second_run_when_caught_up_returns_zero() {
         .await
         .unwrap();
 
-    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams);
+    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await;
     let mut p = CountingProjector::default();
     let mut ck = InMemoryCheckpoint::new();
 
@@ -392,6 +395,7 @@ async fn batch_size_does_not_affect_correctness() {
 
     for batch_size in [1, 3, 7, 20, 100] {
         let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+            .await
             .with_batch_size(batch_size);
         let mut p = CountingProjector::default();
         let mut ck = InMemoryCheckpoint::new();
@@ -429,7 +433,7 @@ async fn in_memory_checkpoint_reset_replays_from_start() {
         .await
         .unwrap();
 
-    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams);
+    let runner = ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await;
     let mut p = CountingProjector::default();
     let mut ck = InMemoryCheckpoint::new();
 

@@ -33,6 +33,7 @@ async fn make_pool(name: &str) -> sqlx::AnyPool {
 async fn bootstrap(pool: &sqlx::AnyPool) {
     eventually_any::run_migrations(pool).await.unwrap();
     ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+        .await
         .run_migrations()
         .await
         .unwrap();
@@ -108,22 +109,26 @@ async fn daemon_runs_multiple_projections() {
     let mut daemon = ProjectionDaemon::new();
 
     daemon.register_with_config(
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).with_batch_size(10),
+        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+            .await
+            .with_batch_size(10),
         counter_a,
         InMemoryCheckpoint::new(),
         BackoffConfig {
-            min_idle_ms: 10,
-            max_idle_ms: 100,
+            min_idle: Duration::from_millis(10),
+            max_idle: Duration::from_millis(100),
             ..Default::default()
         },
     );
     daemon.register_with_config(
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).with_batch_size(10),
+        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+            .await
+            .with_batch_size(10),
         counter_b,
         InMemoryCheckpoint::new(),
         BackoffConfig {
-            min_idle_ms: 10,
-            max_idle_ms: 100,
+            min_idle: Duration::from_millis(10),
+            max_idle: Duration::from_millis(100),
             ..Default::default()
         },
     );
@@ -164,12 +169,14 @@ async fn daemon_picks_up_events_appended_while_running() {
 
     let mut daemon = ProjectionDaemon::new();
     daemon.register_with_config(
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).with_batch_size(10),
+        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams)
+            .await
+            .with_batch_size(10),
         counter,
         InMemoryCheckpoint::new(),
         BackoffConfig {
-            min_idle_ms: 10,
-            max_idle_ms: 50,
+            min_idle: Duration::from_millis(10),
+            max_idle: Duration::from_millis(50),
             ..Default::default()
         },
     );
@@ -219,12 +226,12 @@ async fn daemon_stops_on_cancellation() {
 
     let mut daemon = ProjectionDaemon::new();
     daemon.register_with_config(
-        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams),
+        ProjectionRunner::new(pool.clone(), ProjectionSource::AllStreams).await,
         Counter::default(),
         InMemoryCheckpoint::new(),
         BackoffConfig {
-            min_idle_ms: 10,
-            max_idle_ms: 50,
+            min_idle: Duration::from_millis(10),
+            max_idle: Duration::from_millis(50),
             ..Default::default()
         },
     );

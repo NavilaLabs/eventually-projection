@@ -35,8 +35,6 @@
 use async_trait::async_trait;
 use sqlx::{AnyPool, Row};
 
-// ── Trait ─────────────────────────────────────────────────────────────────
-
 /// Persists and retrieves the last-processed event position for a projection.
 ///
 /// The position is an opaque `i64` — it corresponds to `global_position` when
@@ -65,8 +63,6 @@ pub trait Checkpoint: Send {
         self.save(0).await
     }
 }
-
-// ── SqlCheckpoint ─────────────────────────────────────────────────────────
 
 /// A [`Checkpoint`] backed by a table in the same SQL database as the event
 /// store.
@@ -117,7 +113,6 @@ impl SqlCheckpoint {
             .map(|c| c.backend_name().to_string())
             .unwrap_or_default();
 
-        // Create the checkpoints table if it doesn't exist.
         let create_sql = match backend.as_str() {
             "MySQL" => {
                 "CREATE TABLE IF NOT EXISTS projection_checkpoints (
@@ -156,11 +151,11 @@ impl SqlCheckpoint {
         })
     }
 
-    fn ph(&self, n: usize) -> &'static str {
+    fn placeholder(&self, index: usize) -> &'static str {
         if self.backend == "MySQL" {
             "?"
         } else {
-            match n {
+            match index {
                 1 => "$1",
                 2 => "$2",
                 _ => "$3",
@@ -174,9 +169,9 @@ impl Checkpoint for SqlCheckpoint {
     type Error = sqlx::Error;
 
     async fn load(&mut self) -> Result<i64, Self::Error> {
-        let p1 = self.ph(1);
+        let p1 = self.placeholder(1);
         let sql = format!("SELECT position FROM projection_checkpoints WHERE name = {p1}");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&self.name)
             .fetch_one(&self.pool)
             .await?;
@@ -185,22 +180,16 @@ impl Checkpoint for SqlCheckpoint {
     }
 
     async fn save(&mut self, position: i64) -> Result<(), Self::Error> {
-        let (p1, p2) = (self.ph(1), self.ph(2));
+        let (p1, p2) = (self.placeholder(1), self.placeholder(2));
         let sql = format!("UPDATE projection_checkpoints SET position = {p1} WHERE name = {p2}");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(position)
             .bind(&self.name)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
-
-    async fn reset(&mut self) -> Result<(), Self::Error> {
-        self.save(0).await
-    }
 }
-
-// ── InMemoryCheckpoint ────────────────────────────────────────────────────
 
 /// A [`Checkpoint`] that stores the position in memory.
 ///
